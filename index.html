@@ -1,0 +1,560 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="Haushalt" />
+  <meta name="theme-color" content="#F8F7F4" />
+  <title>Haushalts-App</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@400;500;600&family=DM+Sans:wght@300;400;500&display=swap" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+    html, body, #root { height: 100%; }
+    body { background: #F8F7F4; font-family: 'DM Sans', sans-serif; color: #1C1C1A; overscroll-behavior: none; }
+    button, input, textarea, select { font-family: 'DM Sans', sans-serif; }
+    button { cursor: pointer; border: none; background: none; }
+    @keyframes fadeUp { from { opacity:0; transform:translateY(14px); } to { opacity:1; transform:translateY(0); } }
+    @keyframes fadeIn { from { opacity:0; } to { opacity:1; } }
+    @keyframes spin { to { transform:rotate(360deg); } }
+    @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.35} }
+    .fu { animation: fadeUp .38s ease both; }
+    .fi { animation: fadeIn .28s ease both; }
+    .spin { animation: spin .75s linear infinite; display:inline-flex; }
+    .pulse { animation: pulse 1.6s ease infinite; }
+    .tap:active { transform: scale(.96); transition: transform .1s; }
+    ::-webkit-scrollbar { width: 0; }
+    input:focus, textarea:focus, select:focus { outline: none; border-color: #5B7B5E !important; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+  <script type="text/babel">
+    const { useState, useEffect, useRef, useCallback } = React;
+
+    // ── Design tokens ─────────────────────────────────────────────
+    const T = {
+      bg:"#F8F7F4", surface:"#FFFFFF", surfaceAlt:"#F2F0EB",
+      border:"#E8E4DD", text:"#1C1C1A", textSec:"#8A8782", textMuted:"#B8B4AE",
+      accent:"#5B7B5E", accentL:"#EBF0EB",
+      warm:"#C17F3B", warmL:"#FBF3EA",
+      danger:"#C0392B", blue:"#3B6FC1", blueL:"#EBF0FB",
+    };
+
+    // ── Helpers ───────────────────────────────────────────────────
+    const genId = () => Math.random().toString(36).slice(2,9);
+    const DRIVE_FILE = "haushalts-daten.json";
+    const DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file";
+    const CID_KEY = "hdrive_cid";
+    const DATA_KEY = "hdrive_data";
+
+    const localLoad = () => {
+      try { return JSON.parse(localStorage.getItem(DATA_KEY)||"null") || {lists:[],rezepte:[]}; }
+      catch { return {lists:[],rezepte:[]}; }
+    };
+    const localSave = d => { try { localStorage.setItem(DATA_KEY, JSON.stringify(d)); } catch {} };
+
+    // ── Drive Service ─────────────────────────────────────────────
+    class DriveService {
+      constructor() { this.fileId=null; this.tc=null; }
+      _script(src) {
+        return new Promise((res,rej) => {
+          if (document.querySelector(`script[src="${src}"]`)) return res();
+          const s=document.createElement("script"); s.src=src; s.async=true;
+          s.onload=res; s.onerror=rej; document.head.appendChild(s);
+        });
+      }
+      async load() {
+        await this._script("https://apis.google.com/js/api.js");
+        await new Promise(r=>gapi.load("client",r));
+        await gapi.client.init({});
+        await gapi.client.load("https://www.googleapis.com/discovery/v1/apis/drive/v3/rest");
+        await this._script("https://accounts.google.com/gsi/client");
+      }
+      init(cid) {
+        this.tc = google.accounts.oauth2.initTokenClient({
+          client_id:cid, scope:DRIVE_SCOPE, callback:()=>{}
+        });
+      }
+      requestToken() {
+        return new Promise((res,rej) => {
+          this.tc.callback = r => r.error ? rej(r.error) : res(r.access_token);
+          this.tc.requestAccessToken({prompt:"consent"});
+        });
+      }
+      async findFile() {
+        const r = await gapi.client.drive.files.list({q:`name='${DRIVE_FILE}' and trashed=false`,fields:"files(id)"});
+        const f = (r.result.files||[])[0];
+        if(f) this.fileId=f.id;
+        return f||null;
+      }
+      async read() {
+        if(!await this.findFile()) return null;
+        const r = await gapi.client.drive.files.get({fileId:this.fileId,alt:"media"});
+        return typeof r.result==="string" ? JSON.parse(r.result) : r.result;
+      }
+      async write(data) {
+        const body = JSON.stringify({...data,_t:Date.now()});
+        if(!this.fileId) await this.findFile();
+        if(!this.fileId) {
+          const b="happ_b";
+          const mp = [
+            `--${b}\r\nContent-Type:application/json\r\n\r\n${JSON.stringify({name:DRIVE_FILE,mimeType:"application/json"})}`,
+            `--${b}\r\nContent-Type:application/json\r\n\r\n${body}`,`--${b}--`
+          ].join("\r\n");
+          const r = await gapi.client.request({path:"https://www.googleapis.com/upload/drive/v3/files",method:"POST",params:{uploadType:"multipart"},headers:{"Content-Type":`multipart/related; boundary=${b}`},body:mp});
+          this.fileId=r.result.id;
+        } else {
+          await gapi.client.request({path:`https://www.googleapis.com/upload/drive/v3/files/${this.fileId}`,method:"PATCH",params:{uploadType:"media"},headers:{"Content-Type":"application/json"},body});
+        }
+      }
+    }
+    const ds = new DriveService();
+
+    // ── Icons ─────────────────────────────────────────────────────
+    const Ic = {
+      list: <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><circle cx="3.5" cy="6" r="1.2" fill="currentColor" stroke="none"/><circle cx="3.5" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="3.5" cy="18" r="1.2" fill="currentColor" stroke="none"/></svg>,
+      book: <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>,
+      back: <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><polyline points="15 18 9 12 15 6"/></svg>,
+      plus: <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>,
+      check: <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round"><polyline points="20 6 9 17 4 12"/></svg>,
+      trash: <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>,
+      chevR: <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><polyline points="9 18 15 12 9 6"/></svg>,
+      sync: <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>,
+      drive: <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M12 2L2 19h20L12 2z"/><path d="M2 19h20"/><path d="M12 2L7.5 10"/></svg>,
+      cog: <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>,
+      eye: <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>,
+      eyeOff: <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>,
+    };
+
+    // ── Style helpers ─────────────────────────────────────────────
+    const inp = { width:"100%", padding:"12px 14px", borderRadius:12, border:`1.5px solid ${T.border}`, fontSize:15, background:T.surface, color:T.text, outline:"none" };
+    const lbl = { display:"block", fontSize:11, fontWeight:500, color:T.textSec, letterSpacing:"0.08em", textTransform:"uppercase", marginBottom:8 };
+    const btnP = c => ({ width:"100%", padding:"14px 20px", borderRadius:14, background:c, color:"#fff", fontSize:15, fontWeight:500, display:"flex", alignItems:"center", justifyContent:"center", gap:8, boxShadow:`0 2px 12px ${c}40`, border:"none", cursor:"pointer" });
+    const btnO = c => ({ padding:"12px 20px", borderRadius:14, border:`1.5px solid ${c}`, color:c, fontSize:14, fontWeight:500, display:"flex", alignItems:"center", justifyContent:"center", gap:8, background:"transparent", width:"100%", cursor:"pointer" });
+    const iBox = { background:T.surfaceAlt, borderRadius:12, padding:"14px 16px", border:`1px solid ${T.border}` };
+
+    // ── Shared components ─────────────────────────────────────────
+    function EmptyState({text,sub,delay="0s"}) {
+      return <div className="fu" style={{textAlign:"center",padding:"48px 20px",animationDelay:delay}}>
+        <div style={{fontSize:32,marginBottom:12,color:T.textMuted}}>○</div>
+        <p style={{color:T.textSec,fontSize:15,marginBottom:4}}>{text}</p>
+        {sub&&<p style={{color:T.textMuted,fontSize:13}}>{sub}</p>}
+      </div>;
+    }
+
+    function Section({title,color,children}) {
+      return <div style={{marginBottom:24}}>
+        <p style={{fontSize:11,letterSpacing:"0.1em",textTransform:"uppercase",color,marginBottom:12,fontWeight:500}}>{title}</p>
+        {children}
+      </div>;
+    }
+
+    function Chip({label,active,onClick,color,warm}) {
+      return <button onClick={onClick} style={{padding:"6px 14px",borderRadius:20,fontSize:12,whiteSpace:"nowrap",border:`1.5px solid ${active?color:T.border}`,background:active?(warm?T.warmL:T.accentL):T.surface,color:active?color:T.textSec,fontWeight:active?500:400}}>{label}</button>;
+    }
+
+    function ModuleHeader({title,subtitle,icon,color,onBack,action}) {
+      return <div style={{padding:"52px 20px 20px",background:T.surface,borderBottom:`1px solid ${T.border}`}}>
+        <div style={{display:"flex",justifyContent:"space-between"}}>
+          <button onClick={onBack} style={{display:"flex",alignItems:"center",gap:4,color,fontSize:14,fontWeight:500,marginBottom:12}}>{Ic.back} Zurück</button>
+          {action}
+        </div>
+        <div style={{display:"flex",alignItems:"center",gap:10}}>
+          {icon&&<span style={{color}}>{icon}</span>}
+          <div>
+            <h2 style={{fontFamily:"'Cormorant Garamond',serif",fontSize:28,fontWeight:500}}>{title}</h2>
+            {subtitle&&<p style={{fontSize:12,color:T.textSec,marginTop:2}}>{subtitle}</p>}
+          </div>
+        </div>
+      </div>;
+    }
+
+    // ── Sync bar ──────────────────────────────────────────────────
+    function SyncBar({status,lastSync,onOpen}) {
+      const cfg = {
+        idle:    {color:T.textMuted, label:"Nicht verbunden — Tippen zum Einrichten", dot:T.border},
+        connecting:{color:T.blue,   label:"Verbinde mit Google Drive…", dot:T.blue, anim:true},
+        syncing: {color:T.blue,     label:"Synchronisiere…", dot:T.blue, anim:true},
+        synced:  {color:T.accent,   label:lastSync?`Synchronisiert ${new Date(lastSync).toLocaleTimeString("de-DE",{hour:"2-digit",minute:"2-digit"})} Uhr`:"Verbunden", dot:T.accent},
+        error:   {color:T.danger,   label:"Sync-Fehler — Tippen für Details", dot:T.danger},
+      }[status]||{color:T.textMuted,label:"…",dot:T.border};
+      return <button onClick={onOpen} style={{width:"100%",padding:"9px 20px",background:T.surfaceAlt,borderBottom:`1px solid ${T.border}`,display:"flex",alignItems:"center",gap:8,justifyContent:"space-between",border:"none",cursor:"pointer"}}>
+        <div style={{display:"flex",alignItems:"center",gap:8}}>
+          <div style={{width:8,height:8,borderRadius:"50%",background:cfg.dot,flexShrink:0}} className={cfg.anim?"pulse":""} />
+          <span style={{fontSize:12,color:cfg.color}}>{cfg.label}</span>
+        </div>
+        <span style={{color:T.textMuted}}>{Ic.cog}</span>
+      </button>;
+    }
+
+    // ── Drive setup modal ─────────────────────────────────────────
+    const GUIDE_STEPS = [
+      {n:1,title:"Google Cloud Console öffnen",text:"Öffnet console.cloud.google.com in einem neuen Tab und loggt euch mit eurem Google-Konto ein.",link:"https://console.cloud.google.com"},
+      {n:2,title:"Neues Projekt erstellen",text:'Oben auf "Projekt auswählen" → "Neues Projekt". Name: "Haushalts-App" → "Erstellen".'},
+      {n:3,title:"Google Drive API aktivieren",text:'"APIs und Dienste" → "Bibliothek" → "Google Drive API" suchen → "Aktivieren".'},
+      {n:4,title:"OAuth-Zustimmungsbildschirm",text:'"APIs und Dienste" → "OAuth-Zustimmungsbildschirm" → "Extern" → "Erstellen". App-Name eingeben, E-Mail eintragen, unten speichern.'},
+      {n:5,title:"Anmeldedaten erstellen",text:'"APIs und Dienste" → "Anmeldedaten" → "+ Anmeldedaten erstellen" → "OAuth-Client-ID" → Anwendungstyp: "Webanwendung".'},
+      {n:6,title:"Eure App-Domain eintragen",text:'Bei "Autorisierte JavaScript-Quellen" eure GitHub Pages Adresse eintragen:\n\nhttps://EUER-USERNAME.github.io\n\n(EUER-USERNAME durch euren GitHub-Benutzernamen ersetzen)\n\nDann auf "Erstellen" klicken.'},
+      {n:7,title:"Client ID kopieren",text:'Im erscheinenden Fenster die "Client-ID" kopieren (endet auf .apps.googleusercontent.com) und im nächsten Schritt einfügen.'},
+    ];
+
+    function DriveModal({onClose,onConnect,onDisconnect,isConnected}) {
+      const [page,setPage] = useState(isConnected?"connected":"intro");
+      const [cid,setCid] = useState(()=>localStorage.getItem(CID_KEY)||"");
+      const [show,setShow] = useState(false);
+      const [err,setErr] = useState("");
+      const [loading,setLoading] = useState(false);
+
+      const doConnect = async () => {
+        setLoading(true); setErr("");
+        const res = await onConnect(cid);
+        setLoading(false);
+        if(res?.ok) setPage("connected"); else setErr(res?.err||"Verbindung fehlgeschlagen.");
+      };
+
+      return <div style={{position:"fixed",inset:0,background:"rgba(0,0,0,0.45)",zIndex:100,display:"flex",alignItems:"flex-end",justifyContent:"center"}} onClick={e=>e.target===e.currentTarget&&onClose()}>
+        <div style={{background:T.surface,borderRadius:"24px 24px 0 0",width:"100%",maxWidth:480,padding:"24px 24px 52px",maxHeight:"92vh",overflowY:"auto"}} className="fu">
+          <div style={{width:36,height:4,borderRadius:2,background:T.border,margin:"0 auto 24px"}} />
+
+          {page==="connected" && <>
+            <div style={{textAlign:"center",marginBottom:24}}>
+              <div style={{fontSize:44,marginBottom:12}}>✅</div>
+              <h3 style={{fontFamily:"'Cormorant Garamond',serif",fontSize:24,fontWeight:500,marginBottom:8}}>Google Drive verbunden</h3>
+              <p style={{fontSize:14,color:T.textSec,lineHeight:1.6}}>Eure Daten werden automatisch synchronisiert.</p>
+            </div>
+            <div style={iBox}><p style={{fontSize:13,color:T.textSec,lineHeight:1.8}}>📁 Datei im Drive: <strong>{DRIVE_FILE}</strong><br/>🔄 Automatischer Sync alle 30 Sekunden<br/>👥 Beide Handys sehen dieselben Daten</p></div>
+            <button className="tap" onClick={()=>{onDisconnect();onClose();}} style={{...btnO(T.danger),marginTop:16}}>Verbindung trennen</button>
+            <button className="tap" onClick={onClose} style={{...btnP(T.blue),marginTop:10}}>Schließen</button>
+          </>}
+
+          {page==="intro" && <>
+            <h3 style={{fontFamily:"'Cormorant Garamond',serif",fontSize:24,fontWeight:500,marginBottom:10}}>Google Drive verbinden</h3>
+            <p style={{fontSize:14,color:T.textSec,lineHeight:1.6,marginBottom:20}}>Damit beide Handys dieselben Daten sehen, verbinden wir die App mit eurem Google Drive. Einmalige Einrichtung, ca. 10 Minuten.</p>
+            <div style={iBox}><p style={{fontSize:13,color:T.textSec,lineHeight:1.8}}>🔒 Die App erhält nur Zugriff auf <strong>ihre eigene Datei</strong> im Drive — sonst nichts.<br/>📱 Funktioniert auf allen Geräten.</p></div>
+            <button className="tap" onClick={()=>setPage("guide")} style={{...btnP(T.blue),marginTop:20}}>Schritt-für-Schritt Anleitung →</button>
+            <button className="tap" onClick={()=>setPage("enter")} style={{...btnO(T.textSec),marginTop:10,fontSize:13}}>Ich habe bereits eine Client ID</button>
+          </>}
+
+          {page==="guide" && <>
+            <button onClick={()=>setPage("intro")} style={{color:T.blue,fontSize:13,marginBottom:18,display:"flex",alignItems:"center",gap:4,background:"none",border:"none",cursor:"pointer"}}>{Ic.back} Zurück</button>
+            <h3 style={{fontFamily:"'Cormorant Garamond',serif",fontSize:22,fontWeight:500,marginBottom:20}}>Google Cloud einrichten</h3>
+            <div style={{display:"flex",flexDirection:"column",gap:20}}>
+              {GUIDE_STEPS.map(s=>(
+                <div key={s.n} style={{display:"flex",gap:14}}>
+                  <div style={{width:28,height:28,borderRadius:8,background:T.blueL,color:T.blue,fontSize:13,fontWeight:600,display:"flex",alignItems:"center",justifyContent:"center",flexShrink:0,marginTop:1}}>{s.n}</div>
+                  <div>
+                    <p style={{fontSize:14,fontWeight:500,marginBottom:4}}>{s.title}</p>
+                    <p style={{fontSize:13,color:T.textSec,lineHeight:1.65,whiteSpace:"pre-line"}}>{s.text}</p>
+                    {s.link&&<a href={s.link} target="_blank" rel="noreferrer" style={{fontSize:12,color:T.blue,display:"inline-block",marginTop:4}}>{s.link} ↗</a>}
+                  </div>
+                </div>
+              ))}
+            </div>
+            <button className="tap" onClick={()=>setPage("enter")} style={{...btnP(T.blue),marginTop:24}}>Weiter: Client ID eingeben →</button>
+          </>}
+
+          {page==="enter" && <>
+            <button onClick={()=>setPage("guide")} style={{color:T.blue,fontSize:13,marginBottom:18,display:"flex",alignItems:"center",gap:4,background:"none",border:"none",cursor:"pointer"}}>{Ic.back} Zurück zur Anleitung</button>
+            <h3 style={{fontFamily:"'Cormorant Garamond',serif",fontSize:22,fontWeight:500,marginBottom:10}}>Client ID eingeben</h3>
+            <p style={{fontSize:13,color:T.textSec,lineHeight:1.6,marginBottom:16}}>Fügt die Client ID aus der Google Cloud Console ein.</p>
+            <div style={{position:"relative"}}>
+              <input style={{...inp,paddingRight:44,fontFamily:"monospace",fontSize:12}} type={show?"text":"password"} placeholder="…xxxxxx.apps.googleusercontent.com" value={cid} onChange={e=>setCid(e.target.value)} />
+              <button onClick={()=>setShow(!show)} style={{position:"absolute",right:12,top:"50%",transform:"translateY(-50%)",color:T.textMuted,background:"none",border:"none",cursor:"pointer"}}>{show?Ic.eyeOff:Ic.eye}</button>
+            </div>
+            {err&&<div style={{background:"#FEF2F2",border:"1px solid #FECACA",borderRadius:10,padding:"10px 14px",marginTop:12}}><p style={{fontSize:13,color:T.danger}}>{err}</p></div>}
+            <div style={{...iBox,marginTop:14}}><p style={{fontSize:12,color:T.textSec,lineHeight:1.65}}>💡 Nach dem Klick öffnet sich ein Google-Anmeldefenster. Dort mit eurem Konto einloggen und den Zugriff bestätigen.</p></div>
+            <button className="tap" onClick={doConnect} disabled={loading||!cid.trim()} style={{...btnP(T.blue),marginTop:16,opacity:loading||!cid.trim()?0.6:1}}>
+              {loading?<><span className="spin">{Ic.sync}</span> Verbinde…</>:"Mit Google Drive verbinden"}
+            </button>
+          </>}
+        </div>
+      </div>;
+    }
+
+    // ── List Module ───────────────────────────────────────────────
+    const LIST_TYPES=[{id:"einkauf",label:"Einkauf",emoji:"🛒"},{id:"todo",label:"To-Do",emoji:"✅"},{id:"packliste",label:"Packliste",emoji:"🧳"},{id:"sonstige",label:"Sonstiges",emoji:"📋"}];
+
+    function ItemRow({item,onToggle,onDelete,accent}) {
+      return <div style={{display:"flex",alignItems:"center",gap:12,padding:"12px 0",borderBottom:`1px solid ${T.border}`}}>
+        <button className="tap" onClick={()=>onToggle(item.id)} style={{width:24,height:24,borderRadius:7,flexShrink:0,border:`2px solid ${item.done?accent:T.border}`,background:item.done?accent:"transparent",color:"#fff",display:"flex",alignItems:"center",justifyContent:"center",transition:"all .15s"}}>
+          {item.done&&Ic.check}
+        </button>
+        <span style={{flex:1,fontSize:15,textDecoration:item.done?"line-through":"none",color:item.done?T.textMuted:T.text}}>{item.text}</span>
+        <button onClick={()=>onDelete(item.id)} style={{color:T.textMuted,padding:4,background:"none",border:"none",cursor:"pointer"}}>{Ic.trash}</button>
+      </div>;
+    }
+
+    function ListenModule({lists,onChange,onBack}) {
+      const [view,setView] = useState("overview");
+      const [activeId,setActiveId] = useState(null);
+      const [newName,setNewName] = useState("");
+      const [newType,setNewType] = useState("einkauf");
+      const [newItem,setNewItem] = useState("");
+
+      const active = lists.find(l=>l.id===activeId);
+      const mut = fn => onChange(fn(lists));
+      const typeOf = id => LIST_TYPES.find(t=>t.id===id)||LIST_TYPES[3];
+
+      const createList = () => {
+        if(!newName.trim()) return;
+        const nl={id:genId(),name:newName.trim(),type:newType,items:[],created:Date.now()};
+        mut(ls=>[nl,...ls]); setActiveId(nl.id); setNewName(""); setView("list");
+      };
+      const addItem = () => {
+        if(!newItem.trim()||!activeId) return;
+        mut(ls=>ls.map(l=>l.id===activeId?{...l,items:[...l.items,{id:genId(),text:newItem.trim(),done:false}]}:l));
+        setNewItem("");
+      };
+      const toggle = id=>mut(ls=>ls.map(l=>l.id===activeId?{...l,items:l.items.map(i=>i.id===id?{...i,done:!i.done}:i)}:l));
+      const delItem = id=>mut(ls=>ls.map(l=>l.id===activeId?{...l,items:l.items.filter(i=>i.id!==id)}:l));
+      const clearDone = ()=>mut(ls=>ls.map(l=>l.id===activeId?{...l,items:l.items.filter(i=>!i.done)}:l));
+      const delList = id=>{mut(ls=>ls.filter(l=>l.id!==id));setView("overview");};
+
+      if(view==="overview") return <div style={{minHeight:"100vh",paddingBottom:40}}>
+        <ModuleHeader title="Listen" icon={Ic.list} color={T.accent} onBack={onBack}/>
+        <div style={{padding:"20px"}}>
+          <button className="tap fu" onClick={()=>setView("newList")} style={btnP(T.accent)}>{Ic.plus}<span>Neue Liste</span></button>
+          {lists.length===0?<EmptyState text="Noch keine Listen." sub="Erstelle deine erste Liste." delay="0.1s"/>:(
+            <div style={{marginTop:16,display:"flex",flexDirection:"column",gap:10}} className="fu">
+              {lists.map(l=>{
+                const t=typeOf(l.type); const done=l.items.filter(i=>i.done).length;
+                return <div key={l.id} className="tap" onClick={()=>{setActiveId(l.id);setView("list");}} style={{background:T.surface,border:`1px solid ${T.border}`,borderRadius:14,padding:"16px 18px",display:"flex",alignItems:"center",gap:14,cursor:"pointer"}}>
+                  <span style={{fontSize:22}}>{t.emoji}</span>
+                  <div style={{flex:1}}><div style={{fontWeight:500,fontSize:15}}>{l.name}</div><div style={{fontSize:12,color:T.textSec,marginTop:2}}>{t.label} · {l.items.length} Einträge{done>0&&` · ${done} erledigt`}</div></div>
+                  {Ic.chevR}
+                </div>;
+              })}
+            </div>
+          )}
+        </div>
+      </div>;
+
+      if(view==="newList") return <div style={{minHeight:"100vh",paddingBottom:40}}>
+        <ModuleHeader title="Neue Liste" color={T.accent} onBack={()=>setView("overview")}/>
+        <div style={{padding:"24px 20px",display:"flex",flexDirection:"column",gap:20}} className="fu">
+          <div><label style={lbl}>Name</label><input style={inp} placeholder="z.B. Wocheneinkauf" value={newName} onChange={e=>setNewName(e.target.value)} onKeyDown={e=>e.key==="Enter"&&createList()} autoFocus/></div>
+          <div><label style={lbl}>Typ</label><div style={{display:"flex",gap:8,flexWrap:"wrap"}}>{LIST_TYPES.map(t=><Chip key={t.id} label={`${t.emoji} ${t.label}`} active={newType===t.id} onClick={()=>setNewType(t.id)} color={T.accent}/>)}</div></div>
+          <button className="tap" onClick={createList} style={btnP(T.accent)}>Liste erstellen</button>
+        </div>
+      </div>;
+
+      if(view==="list"&&active) {
+        const open=active.items.filter(i=>!i.done);
+        const done=active.items.filter(i=>i.done);
+        const t=typeOf(active.type);
+        return <div style={{minHeight:"100vh",paddingBottom:80}}>
+          <ModuleHeader title={active.name} subtitle={`${t.emoji} ${t.label}`} color={T.accent} onBack={()=>setView("overview")} action={<button onClick={()=>delList(active.id)} style={{color:T.danger,padding:8,background:"none",border:"none",cursor:"pointer"}}>{Ic.trash}</button>}/>
+          <div style={{padding:"12px 20px 0",borderBottom:`1px solid ${T.border}`,background:T.surface,display:"flex",gap:10}}>
+            <input style={{...inp,flex:1}} placeholder="Eintrag hinzufügen…" value={newItem} onChange={e=>setNewItem(e.target.value)} onKeyDown={e=>e.key==="Enter"&&addItem()}/>
+            <button className="tap" onClick={addItem} style={{width:44,height:44,borderRadius:12,background:T.accent,color:"#fff",display:"flex",alignItems:"center",justifyContent:"center",flexShrink:0,border:"none",cursor:"pointer"}}>{Ic.plus}</button>
+          </div>
+          <div style={{padding:"12px 20px"}} className="fi">
+            {active.items.length===0&&<EmptyState text="Liste ist leer." sub="Füge oben den ersten Eintrag hinzu."/>}
+            {open.map(item=><ItemRow key={item.id} item={item} onToggle={toggle} onDelete={delItem} accent={T.accent}/>)}
+            {done.length>0&&<>
+              <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",margin:"16px 0 10px"}}>
+                <span style={{fontSize:11,color:T.textMuted,letterSpacing:"0.08em",textTransform:"uppercase"}}>Erledigt ({done.length})</span>
+                <button onClick={clearDone} style={{fontSize:12,color:T.danger,background:"none",border:"none",cursor:"pointer"}}>Löschen</button>
+              </div>
+              {done.map(item=><ItemRow key={item.id} item={item} onToggle={toggle} onDelete={delItem} accent={T.accent}/>)}
+            </>}
+          </div>
+        </div>;
+      }
+      return null;
+    }
+
+    // ── Kochbuch Module ───────────────────────────────────────────
+    const KATS=["Frühstück","Pasta & Getreide","Fleisch & Fisch","Vegetarisch","Suppen","Backen","Schnell & einfach","Sonstiges"];
+
+    function KochbuchModule({rezepte,onChange,onBack}) {
+      const [view,setView] = useState("overview");
+      const [activeId,setActiveId] = useState(null);
+      const [fkat,setFkat] = useState(null);
+      const [form,setForm] = useState({name:"",kategorie:"Sonstiges",portionen:2,zutaten:"",schritte:"",notiz:""});
+
+      const active=rezepte.find(r=>r.id===activeId);
+      const filtered=fkat?rezepte.filter(r=>r.kategorie===fkat):rezepte;
+
+      const save=()=>{
+        if(!form.name.trim()) return;
+        onChange([{id:genId(),...form,created:Date.now()},...rezepte]);
+        setView("overview");
+        setForm({name:"",kategorie:"Sonstiges",portionen:2,zutaten:"",schritte:"",notiz:""});
+      };
+
+      if(view==="overview") return <div style={{minHeight:"100vh",paddingBottom:40}}>
+        <ModuleHeader title="Kochbuch" icon={Ic.book} color={T.warm} onBack={onBack}/>
+        <div style={{padding:"20px"}}>
+          <button className="tap fu" onClick={()=>setView("new")} style={btnP(T.warm)}>{Ic.plus}<span>Rezept hinzufügen</span></button>
+          {rezepte.length>0&&<div style={{marginTop:14,display:"flex",gap:8,overflowX:"auto",paddingBottom:4}}>
+            <Chip label="Alle" active={!fkat} onClick={()=>setFkat(null)} color={T.warm} warm/>
+            {[...new Set(rezepte.map(r=>r.kategorie))].map(k=><Chip key={k} label={k} active={fkat===k} onClick={()=>setFkat(fkat===k?null:k)} color={T.warm} warm/>)}
+          </div>}
+          {filtered.length===0?<EmptyState text="Noch keine Rezepte." sub="Füge dein erstes Rezept hinzu." delay="0.1s"/>:(
+            <div style={{marginTop:14,display:"flex",flexDirection:"column",gap:10}} className="fu">
+              {filtered.map(r=>(
+                <div key={r.id} className="tap" onClick={()=>{setActiveId(r.id);setView("detail");}} style={{background:T.surface,border:`1px solid ${T.border}`,borderRadius:14,padding:"16px 18px",display:"flex",alignItems:"center",gap:14,cursor:"pointer"}}>
+                  <div style={{width:44,height:44,borderRadius:12,background:T.warmL,display:"flex",alignItems:"center",justifyContent:"center",fontSize:22}}>🍽️</div>
+                  <div style={{flex:1}}><div style={{fontWeight:500,fontSize:15}}>{r.name}</div><div style={{fontSize:12,color:T.textSec,marginTop:2}}>{r.kategorie} · {r.portionen} Portionen</div></div>
+                  {Ic.chevR}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>;
+
+      if(view==="new") return <div style={{minHeight:"100vh",paddingBottom:40}}>
+        <ModuleHeader title="Neues Rezept" color={T.warm} onBack={()=>setView("overview")}/>
+        <div style={{padding:"24px 20px",display:"flex",flexDirection:"column",gap:18}} className="fu">
+          <div><label style={lbl}>Rezeptname *</label><input style={inp} placeholder="z.B. Spaghetti Carbonara" value={form.name} onChange={e=>setForm({...form,name:e.target.value})} autoFocus/></div>
+          <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:12}}>
+            <div><label style={lbl}>Portionen</label>
+              <div style={{display:"flex",alignItems:"center",gap:10}}>
+                <button onClick={()=>setForm({...form,portionen:Math.max(1,form.portionen-1)})} style={{width:36,height:36,borderRadius:10,border:`1.5px solid ${T.border}`,fontSize:20,display:"flex",alignItems:"center",justifyContent:"center",background:T.surface,cursor:"pointer"}}>−</button>
+                <span style={{fontSize:18,fontWeight:500,minWidth:24,textAlign:"center"}}>{form.portionen}</span>
+                <button onClick={()=>setForm({...form,portionen:form.portionen+1})} style={{width:36,height:36,borderRadius:10,border:`1.5px solid ${T.border}`,fontSize:20,display:"flex",alignItems:"center",justifyContent:"center",background:T.surface,cursor:"pointer"}}>+</button>
+              </div>
+            </div>
+            <div><label style={lbl}>Kategorie</label><select style={{...inp,appearance:"none"}} value={form.kategorie} onChange={e=>setForm({...form,kategorie:e.target.value})}>{KATS.map(k=><option key={k}>{k}</option>)}</select></div>
+          </div>
+          <div><label style={lbl}>Zutaten (eine pro Zeile)</label><textarea style={{...inp,minHeight:100,resize:"vertical"}} placeholder={"200g Spaghetti\n2 Eier\n100g Speck"} value={form.zutaten} onChange={e=>setForm({...form,zutaten:e.target.value})}/></div>
+          <div><label style={lbl}>Zubereitung</label><textarea style={{...inp,minHeight:120,resize:"vertical"}} placeholder="Schritt für Schritt…" value={form.schritte} onChange={e=>setForm({...form,schritte:e.target.value})}/></div>
+          <div><label style={lbl}>Notizen (optional)</label><input style={inp} placeholder="Tipps, Quelle…" value={form.notiz} onChange={e=>setForm({...form,notiz:e.target.value})}/></div>
+          <button className="tap" onClick={save} style={btnP(T.warm)}>Rezept speichern</button>
+        </div>
+      </div>;
+
+      if(view==="detail"&&active) {
+        const zutaten=active.zutaten.split("\n").filter(Boolean);
+        const schritte=active.schritte.split("\n").filter(Boolean);
+        return <div style={{minHeight:"100vh",paddingBottom:60}}>
+          <ModuleHeader title={active.name} subtitle={`${active.kategorie} · ${active.portionen} Portionen`} color={T.warm} onBack={()=>setView("overview")}
+            action={<button onClick={()=>{onChange(rezepte.filter(r=>r.id!==active.id));setView("overview");}} style={{color:T.danger,padding:8,background:"none",border:"none",cursor:"pointer"}}>{Ic.trash}</button>}/>
+          <div style={{padding:"24px 20px"}} className="fi">
+            {zutaten.length>0&&<Section title="Zutaten" color={T.warm}>{zutaten.map((z,i)=><div key={i} style={{padding:"9px 0",borderBottom:`1px solid ${T.border}`,fontSize:14,display:"flex",gap:10}}><span style={{color:T.textMuted,fontSize:12,minWidth:20,paddingTop:1}}>{i+1}.</span>{z}</div>)}</Section>}
+            {schritte.length>0&&<Section title="Zubereitung" color={T.warm}>{schritte.map((s,i)=><div key={i} style={{display:"flex",gap:14,marginBottom:14}}><div style={{width:26,height:26,borderRadius:8,background:T.warmL,color:T.warm,fontSize:12,fontWeight:600,display:"flex",alignItems:"center",justifyContent:"center",flexShrink:0,marginTop:1}}>{i+1}</div><p style={{fontSize:14,lineHeight:1.6,paddingTop:3}}>{s}</p></div>)}</Section>}
+            {active.notiz&&<Section title="Notizen" color={T.warm}><p style={{fontSize:14,color:T.textSec,lineHeight:1.6}}>{active.notiz}</p></Section>}
+          </div>
+        </div>;
+      }
+      return null;
+    }
+
+    // ── Home screen ───────────────────────────────────────────────
+    function HomeScreen({onNavigate,syncStatus,lastSync,isConnected,onOpenSettings}) {
+      const mods=[
+        {id:"listen",icon:Ic.list,label:"Listen",sub:"Einkauf · To-Do · Packlisten",color:T.accent,colorL:T.accentL,delay:"0s"},
+        {id:"kochbuch",icon:Ic.book,label:"Kochbuch",sub:"Rezepte · Portionen · Planung",color:T.warm,colorL:T.warmL,delay:"0.08s"},
+      ];
+      return <div style={{minHeight:"100vh",paddingBottom:40}}>
+        <div style={{padding:"56px 24px 24px",borderBottom:`1px solid ${T.border}`,background:T.surface}} className="fu">
+          <p style={{fontSize:11,letterSpacing:"0.12em",color:T.textMuted,textTransform:"uppercase",marginBottom:8}}>Unser Zuhause</p>
+          <h1 style={{fontFamily:"'Cormorant Garamond',serif",fontSize:36,fontWeight:500}}>Haushalts&shy;app</h1>
+        </div>
+        <SyncBar status={syncStatus} lastSync={lastSync} onOpen={onOpenSettings}/>
+        <div style={{padding:"24px 20px",display:"flex",flexDirection:"column",gap:12}}>
+          <p style={{fontSize:11,letterSpacing:"0.1em",color:T.textMuted,textTransform:"uppercase",marginBottom:4}}>Module</p>
+          {mods.map(m=>(
+            <button key={m.id} className="tap fu" onClick={()=>onNavigate(m.id)} style={{width:"100%",background:T.surface,border:`1px solid ${T.border}`,borderRadius:16,padding:"22px 20px",display:"flex",alignItems:"center",gap:18,textAlign:"left",animationDelay:m.delay,boxShadow:"0 1px 3px rgba(0,0,0,0.04)",cursor:"pointer"}}>
+              <div style={{width:52,height:52,borderRadius:14,background:m.colorL,display:"flex",alignItems:"center",justifyContent:"center",color:m.color,flexShrink:0}}>{m.icon}</div>
+              <div style={{flex:1}}><div style={{fontSize:17,fontWeight:500,marginBottom:3}}>{m.label}</div><div style={{fontSize:13,color:T.textSec}}>{m.sub}</div></div>
+              <div style={{color:T.textMuted}}>{Ic.chevR}</div>
+            </button>
+          ))}
+        </div>
+        {!isConnected&&<div style={{margin:"0 20px"}} className="fu">
+          <button className="tap" onClick={onOpenSettings} style={{width:"100%",background:T.blueL,border:`1px solid ${T.blue}30`,borderRadius:14,padding:"16px 20px",display:"flex",alignItems:"center",gap:14,textAlign:"left",cursor:"pointer"}}>
+            <div style={{width:44,height:44,borderRadius:12,background:`${T.blue}22`,display:"flex",alignItems:"center",justifyContent:"center",color:T.blue,flexShrink:0}}>{Ic.drive}</div>
+            <div style={{flex:1}}><div style={{fontSize:14,fontWeight:500,color:T.blue,marginBottom:2}}>Google Drive verbinden</div><div style={{fontSize:12,color:T.textSec}}>Beide Handys synchronisieren</div></div>
+            <div style={{color:T.textMuted}}>{Ic.chevR}</div>
+          </button>
+        </div>}
+      </div>;
+    }
+
+    // ── App Root ──────────────────────────────────────────────────
+    function App() {
+      const [screen,setScreen] = useState("home");
+      const [modal,setModal] = useState(false);
+      const [data,setData] = useState(()=>localLoad());
+      const [syncStatus,setSyncStatus] = useState("idle");
+      const [lastSync,setLastSync] = useState(null);
+      const [isConnected,setIsConnected] = useState(false);
+      const [scriptsLoaded,setScriptsLoaded] = useState(false);
+      const pushTimer = useRef(null);
+      const isSyncing = useRef(false);
+
+      const updateData = useCallback((key,value) => {
+        setData(prev=>{const next={...prev,[key]:value};localSave(next);return next;});
+      },[]);
+
+      const push = useCallback(async d=>{
+        if(!isConnected||isSyncing.current) return;
+        isSyncing.current=true; setSyncStatus("syncing");
+        try{await ds.write(d);setLastSync(Date.now());setSyncStatus("synced");}
+        catch{setSyncStatus("error");}
+        finally{isSyncing.current=false;}
+      },[isConnected]);
+
+      const pull = useCallback(async()=>{
+        if(isSyncing.current) return;
+        isSyncing.current=true; setSyncStatus("syncing");
+        try{
+          const remote=await ds.read();
+          if(remote){const{_t,...d}=remote;setData(prev=>{const m={...prev,...d};localSave(m);return m;});}
+          setLastSync(Date.now()); setSyncStatus("synced");
+        }catch{setSyncStatus("error");}
+        finally{isSyncing.current=false;}
+      },[]);
+
+      const connect = useCallback(async cid=>{
+        if(!cid.trim()) return{err:"Bitte Client ID eingeben."};
+        setSyncStatus("connecting");
+        try{
+          if(!scriptsLoaded){await ds.load();setScriptsLoaded(true);}
+          ds.init(cid);
+          await ds.requestToken();
+          localStorage.setItem(CID_KEY,cid);
+          setIsConnected(true);
+          await pull();
+          return{ok:true};
+        }catch(e){setSyncStatus("error");return{err:String(e)};}
+      },[scriptsLoaded,pull]);
+
+      const disconnect=()=>{setIsConnected(false);setSyncStatus("idle");ds.fileId=null;};
+
+      useEffect(()=>{
+        if(!isConnected) return;
+        const iv=setInterval(pull,30000);
+        return()=>clearInterval(iv);
+      },[isConnected,pull]);
+
+      useEffect(()=>{
+        if(!isConnected) return;
+        clearTimeout(pushTimer.current);
+        pushTimer.current=setTimeout(()=>push(data),1500);
+        return()=>clearTimeout(pushTimer.current);
+      },[data,isConnected,push]);
+
+      return <div style={{maxWidth:480,margin:"0 auto",minHeight:"100vh",background:T.bg}}>
+        {screen==="home"&&<HomeScreen onNavigate={setScreen} syncStatus={syncStatus} lastSync={lastSync} isConnected={isConnected} onOpenSettings={()=>setModal(true)}/>}
+        {screen==="listen"&&<ListenModule lists={data.lists} onChange={v=>updateData("lists",v)} onBack={()=>setScreen("home")}/>}
+        {screen==="kochbuch"&&<KochbuchModule rezepte={data.rezepte} onChange={v=>updateData("rezepte",v)} onBack={()=>setScreen("home")}/>}
+        {modal&&<DriveModal onClose={()=>setModal(false)} onConnect={connect} onDisconnect={disconnect} isConnected={isConnected}/>}
+      </div>;
+    }
+
+    ReactDOM.createRoot(document.getElementById("root")).render(<App/>);
+  </script>
+</body>
+</html>
